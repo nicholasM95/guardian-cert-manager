@@ -11,7 +11,7 @@
 
     <groupId>be.nicholasmeyers</groupId>
     <artifactId>guardian-cert-manager</artifactId>
-    <version>1.0.0-SNAPSHOT</version>
+    <version>0.0.1-SNAPSHOT</version>
 
     <name>guardian-cert-manager</name>
     <description>guardian-cert-manager</description>
@@ -35,19 +35,23 @@
 
     </dependencies>
 
-    <plugin>
-        <groupId>org.springframework.boot</groupId>
-        <artifactId>spring-boot-maven-plugin</artifactId>
-        <configuration>
-            <image>
-                <env>
-                    <BP_JVM_VERSION>25</BP_JVM_VERSION>
-                </env>
-                <volumes>
-                    <volume>/data</volume>
-                </volumes>
-            </image>
-        </configuration>
-    </plugin>
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+                <configuration>
+                    <image>
+                        <env>
+                            <BP_JVM_VERSION>25</BP_JVM_VERSION>
+                        </env>
+                        <volumes>
+                            <volume>/data</volume>
+                        </volumes>
+                    </image>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
 
 </project>
