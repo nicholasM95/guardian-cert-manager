@@ -45,9 +45,6 @@
                         <env>
                             <BP_JVM_VERSION>25</BP_JVM_VERSION>
                         </env>
-                        <volumes>
-                            <volume>/data</volume>
-                        </volumes>
                     </image>
                 </configuration>
             </plugin>
