@@ -1,0 +1,23 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended"
+  ],
+  "assignees": [
+    "nicholasM95"
+  ],
+  "baseBranchPatterns": [
+    "develop"
+  ],
+  "packageRules": [
+    {
+      "matchFileNames": [
+        ".github/workflows/**",
+        ".mvn/wrapper/**"
+      ],
+      "automerge": true,
+      "automergeType": "pr",
+      "ignoreTests": true
+    }
+  ]
+}

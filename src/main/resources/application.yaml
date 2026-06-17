@@ -1,0 +1,13 @@
+spring:
+  application:
+    name: guardian-cert-manager
+  main:
+    banner-mode: off
+
+directory:
+  account-key-path: ${ACCOUNT_KEY_PATH}
+  certificates-path: ${CERTIFICATES_PATH}
+
+acme:
+  email: ${EMAIL}
+  staging-enabled: ${STAGING_ENABLED}
