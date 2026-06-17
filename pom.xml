@@ -35,13 +35,19 @@
 
     </dependencies>
 
-    <build>
-        <plugins>
-            <plugin>
-                <groupId>org.springframework.boot</groupId>
-                <artifactId>spring-boot-maven-plugin</artifactId>
-            </plugin>
-        </plugins>
-    </build>
+    <plugin>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-maven-plugin</artifactId>
+        <configuration>
+            <image>
+                <env>
+                    <BP_JVM_VERSION>25</BP_JVM_VERSION>
+                </env>
+                <volumes>
+                    <volume>/data</volume>
+                </volumes>
+            </image>
+        </configuration>
+    </plugin>
 
 </project>
