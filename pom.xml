@@ -11,7 +11,7 @@
 
     <groupId>be.nicholasmeyers</groupId>
     <artifactId>guardian-cert-manager</artifactId>
-    <version>0.0.1-SNAPSHOT</version>
+    <version>1.0.0-SNAPSHOT</version>
 
     <name>guardian-cert-manager</name>
     <description>guardian-cert-manager</description>
