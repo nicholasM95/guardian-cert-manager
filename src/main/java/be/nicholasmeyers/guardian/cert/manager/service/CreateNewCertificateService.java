@@ -121,15 +121,22 @@ public class CreateNewCertificateService {
 
         log.info("Challenge stored for domain {} with token: {}", domain, token);
 
-        challenge.get().trigger();
+        try {
+            challenge.get().trigger();
 
-        while (challenge.get().getStatus() != Status.VALID && challenge.get().getStatus() != Status.INVALID) {
-            Thread.sleep(3000);
-            log.info("Challenge status: {}", challenge.get().getStatus());
-            challenge.get().fetch();
+            while (challenge.get().getStatus() != Status.VALID && challenge.get().getStatus() != Status.INVALID) {
+                Thread.sleep(3000);
+                log.info("Challenge status: {}", challenge.get().getStatus());
+                challenge.get().fetch();
+            }
+        } finally {
+            challengeRepository.deleteByToken(token);
         }
 
-        challengeRepository.deleteByToken(token);
+        if (challenge.get().getStatus() != Status.VALID) {
+            String error = challenge.get().getError().map(Object::toString).orElse("no error details provided");
+            throw new IllegalStateException("Challenge failed for domain " + domain + ": " + error);
+        }
 
         log.info("Challenge completed successfully for domain: {}", domain);
     }
