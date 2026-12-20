@@ -17,9 +17,9 @@ public class RenewCertJob {
         this.renewCertService = renewCertService;
     }
 
-    @Scheduled(initialDelay = 10000, fixedDelay = 10000)
+    @Scheduled(cron = "${renewal.cron}")
     public void renewCert() {
-        log.info("Renew cert");
+        log.debug("Renew cert");
         renewCertService.renewCert();
     }
 }

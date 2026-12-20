@@ -11,3 +11,7 @@ directory:
 acme:
   email: ${EMAIL}
   staging-enabled: ${STAGING_ENABLED}
+
+renewal:
+  cron: ${RENEWAL_CRON:0 17 3,15 * * *}
+  days-before-expiry: ${RENEWAL_DAYS_BEFORE_EXPIRY:14}
