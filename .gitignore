@@ -30,3 +30,7 @@ build/
 
 ### VS Code ###
 .vscode/
+
+### Runtime data (ACME account key, issued certificates) ###
+app/data/
+*.key
