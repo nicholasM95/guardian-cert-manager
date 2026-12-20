@@ -6,11 +6,13 @@ import be.nicholasmeyers.guardian.cert.manager.repository.CertificateRepository;
 import be.nicholasmeyers.guardian.cert.manager.repository.ChallengeEntity;
 import be.nicholasmeyers.guardian.cert.manager.repository.ChallengeRepository;
 import org.shredzone.acme4j.Account;
+import org.shredzone.acme4j.AcmeJsonResource;
 import org.shredzone.acme4j.Authorization;
 import org.shredzone.acme4j.Certificate;
 import org.shredzone.acme4j.Order;
 import org.shredzone.acme4j.Status;
 import org.shredzone.acme4j.challenge.Http01Challenge;
+import org.shredzone.acme4j.exception.AcmeException;
 import org.shredzone.acme4j.util.CSRBuilder;
 import org.shredzone.acme4j.util.KeyPairUtils;
 import org.slf4j.Logger;
@@ -20,13 +22,16 @@ import org.springframework.stereotype.Service;
 
 import java.security.KeyPair;
 import java.security.cert.X509Certificate;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 
 /**
  * Issues a certificate for a domain via ACME (HTTP-01), writes it to disk and registers it in the
@@ -35,7 +40,13 @@ import java.util.concurrent.locks.ReentrantLock;
 @Service
 public class CertificateIssuer {
 
+    /** Wait between two polls when the ACME server does not send a {@code Retry-After}. */
     static final Duration DEFAULT_POLL_INTERVAL = Duration.ofSeconds(3);
+    /** Total time budget per polling loop (challenge or order). */
+    static final Duration DEFAULT_POLL_TIMEOUT = Duration.ofMinutes(2);
+    /** Upper bound for a single wait, whatever {@code Retry-After} the ACME server sends. */
+    static final Duration DEFAULT_MAX_POLL_WAIT = Duration.ofSeconds(30);
+    /** Secondary safety net next to the time budget, e.g. when the server keeps sending a past {@code Retry-After}. */
     static final int DEFAULT_MAX_POLL_ATTEMPTS = 100;
 
     private static final Logger log = LoggerFactory.getLogger(CertificateIssuer.class);
@@ -46,22 +57,40 @@ public class CertificateIssuer {
     private final Account account;
     private final Duration pollInterval;
     private final int maxPollAttempts;
+    private final Duration pollTimeout;
+    private final Duration maxPollWait;
+    private final Clock clock;
+    private final Sleeper sleeper;
     private final Map<String, ReentrantLock> domainLocks = new ConcurrentHashMap<>();
+
+    /**
+     * Waits for the given duration. Abstracted so tests can verify the waits without really sleeping.
+     */
+    @FunctionalInterface
+    interface Sleeper {
+        void sleep(Duration duration) throws InterruptedException;
+    }
 
     @Autowired
     public CertificateIssuer(ChallengeRepository challengeRepository, CertificateRepository certificateRepository,
                              CertificateFileStore certificateFileStore, Account account) {
-        this(challengeRepository, certificateRepository, certificateFileStore, account, DEFAULT_POLL_INTERVAL, DEFAULT_MAX_POLL_ATTEMPTS);
+        this(challengeRepository, certificateRepository, certificateFileStore, account, DEFAULT_POLL_INTERVAL,
+                DEFAULT_MAX_POLL_ATTEMPTS, DEFAULT_POLL_TIMEOUT, DEFAULT_MAX_POLL_WAIT, Clock.systemUTC(), Thread::sleep);
     }
 
     CertificateIssuer(ChallengeRepository challengeRepository, CertificateRepository certificateRepository,
-                      CertificateFileStore certificateFileStore, Account account, Duration pollInterval, int maxPollAttempts) {
+                      CertificateFileStore certificateFileStore, Account account, Duration pollInterval,
+                      int maxPollAttempts, Duration pollTimeout, Duration maxPollWait, Clock clock, Sleeper sleeper) {
         this.challengeRepository = challengeRepository;
         this.certificateRepository = certificateRepository;
         this.certificateFileStore = certificateFileStore;
         this.account = account;
         this.pollInterval = pollInterval;
         this.maxPollAttempts = maxPollAttempts;
+        this.pollTimeout = pollTimeout;
+        this.maxPollWait = maxPollWait;
+        this.clock = clock;
+        this.sleeper = sleeper;
     }
 
     /**
@@ -103,17 +132,7 @@ public class CertificateIssuer {
 
         order.execute(csrBuilder.getEncoded());
 
-        int attempts = 0;
-        while (!isFinal(order.getStatus())) {
-            if (attempts >= maxPollAttempts) {
-                throw new CertificateIssuanceException("Timed out waiting for order of domain " + domain
-                        + " after " + attempts + " attempts, last status " + order.getStatus());
-            }
-            attempts++;
-            Thread.sleep(pollInterval.toMillis());
-            log.info("Certificate request status: {}", order.getStatus());
-            order.fetch();
-        }
+        awaitFinalStatus("order", domain, order, order::getStatus);
 
         log.info("Certificate request completed for domain: {} -- status {}", domain, order.getStatus());
         if (order.getStatus() != Status.VALID) {
@@ -161,17 +180,7 @@ public class CertificateIssuer {
         try {
             challenge.get().trigger();
 
-            int attempts = 0;
-            while (!isFinal(challenge.get().getStatus())) {
-                if (attempts >= maxPollAttempts) {
-                    throw new CertificateIssuanceException("Timed out waiting for challenge of domain " + domain
-                            + " after " + attempts + " attempts, last status " + challenge.get().getStatus());
-                }
-                attempts++;
-                Thread.sleep(pollInterval.toMillis());
-                log.info("Challenge status: {}", challenge.get().getStatus());
-                challenge.get().fetch();
-            }
+            awaitFinalStatus("challenge", domain, challenge.get(), challenge.get()::getStatus);
         } finally {
             challengeRepository.deleteByToken(token);
         }
@@ -182,6 +191,45 @@ public class CertificateIssuer {
         }
 
         log.info("Challenge completed successfully for domain: {}", domain);
+    }
+
+    /**
+     * Polls the resource until its status is VALID or INVALID. Between two polls it waits until the
+     * {@code Retry-After} instant sent by the ACME server, or {@link #pollInterval} when there is none. A single wait
+     * never exceeds {@link #maxPollWait} nor the remaining time budget. Throws a "Timed out" exception once the
+     * {@link #pollTimeout} budget or {@link #maxPollAttempts} is exhausted.
+     */
+    private void awaitFinalStatus(String resourceName, String domain, AcmeJsonResource resource,
+                                  Supplier<Status> status) throws AcmeException, InterruptedException {
+        Instant start = clock.instant();
+        Instant deadline = start.plus(pollTimeout);
+        Optional<Instant> retryAfter = resource.getRetryAfter();
+        int attempts = 0;
+        while (!isFinal(status.get())) {
+            Instant now = clock.instant();
+            if (attempts >= maxPollAttempts || !now.isBefore(deadline)) {
+                throw new CertificateIssuanceException("Timed out waiting for " + resourceName + " of domain " + domain
+                        + " after " + attempts + " attempts (" + Duration.between(start, now).toSeconds()
+                        + "s), last status " + status.get());
+            }
+            attempts++;
+            sleeper.sleep(nextWait(retryAfter, now, deadline));
+            log.info("Status of {} for domain {}: {}", resourceName, domain, status.get());
+            retryAfter = resource.fetch();
+        }
+    }
+
+    private Duration nextWait(Optional<Instant> retryAfter, Instant now, Instant deadline) {
+        Duration wait = retryAfter
+                .map(instant -> Duration.between(now, instant))
+                .map(duration -> duration.isNegative() ? Duration.ZERO : duration)
+                .map(duration -> min(duration, maxPollWait))
+                .orElse(pollInterval);
+        return min(wait, Duration.between(now, deadline));
+    }
+
+    private static Duration min(Duration a, Duration b) {
+        return a.compareTo(b) <= 0 ? a : b;
     }
 
     private static boolean isFinal(Status status) {

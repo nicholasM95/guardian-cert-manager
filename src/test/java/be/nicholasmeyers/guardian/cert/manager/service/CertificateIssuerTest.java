@@ -18,11 +18,16 @@ import org.shredzone.acme4j.challenge.Http01Challenge;
 
 import java.io.IOException;
 import java.security.cert.X509Certificate;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -55,8 +60,24 @@ class CertificateIssuerTest {
     private final Certificate certificate = mock(Certificate.class);
     private final X509Certificate leafCertificate = mock(X509Certificate.class);
 
+    private static final Duration POLL_INTERVAL = Duration.ofSeconds(3);
+    private static final Duration POLL_TIMEOUT = Duration.ofSeconds(10);
+    private static final Duration MAX_POLL_WAIT = Duration.ofSeconds(30);
+
+    private final MutableClock clock = new MutableClock(Instant.parse("2026-01-01T00:00:00Z"));
+    private final List<Duration> sleeps = new ArrayList<>();
+    private final CertificateIssuer.Sleeper sleeper = duration -> {
+        sleeps.add(duration);
+        clock.advance(duration);
+    };
+
     private final CertificateIssuer issuer = new CertificateIssuer(challengeRepository, certificateRepository,
-            certificateFileStore, account, Duration.ZERO, MAX_POLL_ATTEMPTS);
+            certificateFileStore, account, Duration.ZERO, MAX_POLL_ATTEMPTS, POLL_TIMEOUT, MAX_POLL_WAIT, clock, sleeper);
+
+    private CertificateIssuer timedIssuer(Duration pollTimeout) {
+        return new CertificateIssuer(challengeRepository, certificateRepository, certificateFileStore, account,
+                POLL_INTERVAL, 100, pollTimeout, MAX_POLL_WAIT, clock, sleeper);
+    }
 
     @BeforeEach
     void setUp() throws Exception {
@@ -163,5 +184,170 @@ class CertificateIssuerTest {
                 .hasMessageContaining("disk full");
 
         verify(certificateRepository, never()).save(any());
+    }
+
+    @Test
+    void issue_whenChallengeFetchReturnsRetryAfter_thenItIsUsedAsWait() throws Exception {
+        when(leafCertificate.getNotAfter()).thenReturn(new Date());
+        AtomicReference<Status> challengeStatus = new AtomicReference<>(Status.PENDING);
+        when(challenge.getStatus()).thenAnswer(invocation -> challengeStatus.get());
+        when(challenge.fetch())
+                .thenAnswer(invocation -> Optional.of(clock.instant().plusSeconds(10)))
+                .thenAnswer(invocation -> {
+                    challengeStatus.set(Status.VALID);
+                    return Optional.empty();
+                });
+
+        timedIssuer(Duration.ofMinutes(2)).issue(DOMAIN);
+
+        assertThat(sleeps).containsExactly(POLL_INTERVAL, Duration.ofSeconds(10));
+        verify(challengeRepository).deleteByToken(TOKEN);
+    }
+
+    @Test
+    void issue_whenOrderFetchReturnsRetryAfter_thenItIsUsedAsWait() throws Exception {
+        when(leafCertificate.getNotAfter()).thenReturn(new Date());
+        AtomicReference<Status> orderStatus = new AtomicReference<>(Status.PROCESSING);
+        when(order.getStatus()).thenAnswer(invocation -> orderStatus.get());
+        when(order.fetch())
+                .thenAnswer(invocation -> Optional.of(clock.instant().plusSeconds(7)))
+                .thenAnswer(invocation -> {
+                    orderStatus.set(Status.VALID);
+                    return Optional.empty();
+                });
+
+        timedIssuer(Duration.ofMinutes(2)).issue(DOMAIN);
+
+        assertThat(sleeps).containsExactly(POLL_INTERVAL, Duration.ofSeconds(7));
+        verify(certificateRepository).save(any());
+    }
+
+    @Test
+    void issue_whenRetryAfterIsKnownBeforeFirstPoll_thenItIsUsedForTheFirstWait() throws Exception {
+        when(leafCertificate.getNotAfter()).thenReturn(new Date());
+        AtomicReference<Status> challengeStatus = new AtomicReference<>(Status.PENDING);
+        when(challenge.getStatus()).thenAnswer(invocation -> challengeStatus.get());
+        when(challenge.getRetryAfter()).thenReturn(Optional.of(clock.instant().plusSeconds(5)));
+        when(challenge.fetch()).thenAnswer(invocation -> {
+            challengeStatus.set(Status.VALID);
+            return Optional.empty();
+        });
+
+        timedIssuer(Duration.ofMinutes(2)).issue(DOMAIN);
+
+        assertThat(sleeps).containsExactly(Duration.ofSeconds(5));
+    }
+
+    @Test
+    void issue_whenFetchReturnsNoRetryAfter_thenDefaultIntervalIsUsed() throws Exception {
+        when(leafCertificate.getNotAfter()).thenReturn(new Date());
+        AtomicReference<Status> challengeStatus = new AtomicReference<>(Status.PENDING);
+        when(challenge.getStatus()).thenAnswer(invocation -> challengeStatus.get());
+        when(challenge.fetch())
+                .thenReturn(Optional.empty())
+                .thenAnswer(invocation -> {
+                    challengeStatus.set(Status.VALID);
+                    return Optional.empty();
+                });
+
+        timedIssuer(Duration.ofMinutes(2)).issue(DOMAIN);
+
+        assertThat(sleeps).containsExactly(POLL_INTERVAL, POLL_INTERVAL);
+    }
+
+    @Test
+    void issue_whenRetryAfterIsFarInTheFuture_thenWaitIsCappedByMaxWaitAndRemainingBudget() throws Exception {
+        when(challenge.getStatus()).thenReturn(Status.PENDING);
+        when(challenge.fetch()).thenAnswer(invocation -> Optional.of(clock.instant().plus(Duration.ofHours(1))));
+
+        assertThatThrownBy(() -> timedIssuer(Duration.ofSeconds(45)).issue(DOMAIN))
+                .isInstanceOf(CertificateIssuanceException.class)
+                .hasMessageContaining("Timed out");
+
+        assertThat(sleeps).containsExactly(POLL_INTERVAL, MAX_POLL_WAIT, Duration.ofSeconds(12));
+        verify(challengeRepository).deleteByToken(TOKEN);
+    }
+
+    @Test
+    void issue_whenChallengeExceedsTotalTimeout_thenTimedOutAndChallengeIsRemoved() throws Exception {
+        when(challenge.getStatus()).thenReturn(Status.PENDING);
+
+        assertThatThrownBy(() -> timedIssuer(POLL_TIMEOUT).issue(DOMAIN))
+                .isInstanceOf(CertificateIssuanceException.class)
+                .hasMessageContaining("Timed out")
+                .hasMessageContaining("challenge")
+                .hasMessageContaining(DOMAIN)
+                .hasMessageContaining("PENDING");
+
+        assertThat(sleeps).containsExactly(POLL_INTERVAL, POLL_INTERVAL, POLL_INTERVAL, Duration.ofSeconds(1));
+        verify(challenge, times(4)).fetch();
+        verify(challengeRepository).deleteByToken(TOKEN);
+        verify(certificateRepository, never()).save(any());
+    }
+
+    @Test
+    void issue_whenOrderExceedsTotalTimeout_thenTimedOutAndNothingIsStored() throws Exception {
+        when(order.getStatus()).thenReturn(Status.PROCESSING);
+
+        assertThatThrownBy(() -> timedIssuer(POLL_TIMEOUT).issue(DOMAIN))
+                .isInstanceOf(CertificateIssuanceException.class)
+                .hasMessageContaining("Timed out")
+                .hasMessageContaining("order")
+                .hasMessageContaining(DOMAIN)
+                .hasMessageContaining("PROCESSING");
+
+        assertThat(sleeps).containsExactly(POLL_INTERVAL, POLL_INTERVAL, POLL_INTERVAL, Duration.ofSeconds(1));
+        verify(order, times(4)).fetch();
+        verify(certificateFileStore, never()).write(anyString(), anyList(), any());
+        verify(certificateRepository, never()).save(any());
+    }
+
+    @Test
+    void issue_whenInterruptedWhilePolling_thenInterruptFlagIsRestoredAndExceptionIsWrapped() {
+        when(challenge.getStatus()).thenReturn(Status.PENDING);
+        CertificateIssuer interruptedIssuer = new CertificateIssuer(challengeRepository, certificateRepository,
+                certificateFileStore, account, POLL_INTERVAL, 100, POLL_TIMEOUT, MAX_POLL_WAIT, clock,
+                duration -> {
+                    throw new InterruptedException("stop");
+                });
+
+        try {
+            assertThatThrownBy(() -> interruptedIssuer.issue(DOMAIN))
+                    .isInstanceOf(CertificateIssuanceException.class)
+                    .hasMessageContaining("Interrupted")
+                    .hasCauseInstanceOf(InterruptedException.class);
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+            verify(challengeRepository).deleteByToken(TOKEN);
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    private static final class MutableClock extends Clock {
+
+        private Instant instant;
+
+        private MutableClock(Instant instant) {
+            this.instant = instant;
+        }
+
+        void advance(Duration duration) {
+            instant = instant.plus(duration);
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return instant;
+        }
     }
 }
