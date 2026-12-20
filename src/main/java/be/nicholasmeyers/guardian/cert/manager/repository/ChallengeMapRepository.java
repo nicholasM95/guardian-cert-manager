@@ -2,35 +2,29 @@ package be.nicholasmeyers.guardian.cert.manager.repository;
 
 import org.springframework.stereotype.Component;
 
-import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 
 @Component
 public class ChallengeMapRepository implements ChallengeRepository {
 
-    private final Map<String, String> challengeMap = new HashMap<>();
+    private final Map<String, String> challengeMap = new ConcurrentHashMap<>();
 
     @Override
     public void save(ChallengeEntity challengeEntity) {
-        if (challengeMap.containsKey(challengeEntity.getToken())) {
+        if (challengeMap.putIfAbsent(challengeEntity.getToken(), challengeEntity.getAuthorization()) != null) {
             throw new RuntimeException("Challenge already exists");
         }
-        challengeMap.put(challengeEntity.getToken(), challengeEntity.getAuthorization());
     }
 
     @Override
     public void deleteByToken(String token) {
-        if (challengeMap.containsKey(token)) {
-            challengeMap.remove(token);
-        }
+        challengeMap.remove(token);
     }
 
     @Override
     public Optional<String> getAuthorizationByToken(String token) {
-        if (challengeMap.containsKey(token)) {
-            return Optional.of(challengeMap.get(token));
-        }
-        return Optional.empty();
+        return Optional.ofNullable(challengeMap.get(token));
     }
 }
